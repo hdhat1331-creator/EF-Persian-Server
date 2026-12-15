@@ -1,0 +1,4 @@
+# Copy to .dev.vars locally. Never commit real secrets.
+IMAGEKIT_PRIVATE_KEY=
+ADMIN_PASSWORD_HASH=
+SESSION_DAYS=30
