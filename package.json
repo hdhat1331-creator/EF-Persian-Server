@@ -1,0 +1,17 @@
+{
+  "name": "ef-persian-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy:test": "wrangler deploy --config wrangler.test.toml",
+    "db:migrate:test": "wrangler d1 migrations apply ef-persian-db-test --remote --config wrangler.test.toml",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20261215.0",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.50.0"
+  }
+}
