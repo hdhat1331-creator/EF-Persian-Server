@@ -5,6 +5,7 @@ interface Env {
   IMAGEKIT_PRIVATE_KEY?: string;
   IMAGEKIT_URL_ENDPOINT?: string;
   CORS_ORIGIN?: string;
+  CHAT_BRIDGE_SECRET?: string;
   SESSION_DAYS?: string;
   ADMIN_USERNAME?: string;
   ADMIN_PASSWORD_HASH?: string;
@@ -123,8 +124,50 @@ async function handle(req:Request,env:Env):Promise<Response>{const url=new URL(r
  if(method==="POST"&&path==="/api/v1/auth/register"){const b=await body(req),username=str(b.username,24),displayName=str(b.displayName,40),password=str(b.password,200);if(!/^[a-zA-Z0-9_]{3,24}$/.test(username))return fail("نام کاربری باید ۳ تا ۲۴ نویسه انگلیسی، عدد یا زیرخط باشد.",400,env);if(["efootball",(env.ADMIN_USERNAME||"Reports").toLowerCase(),"reports","ef_persian","konami","easports","ea_sports","messi","leomessi","ronaldo","cristiano","cr7","neymar","neymarjr","mbappe","kylianmbappe","haaland","erlinghaaland","real madrid","realmadrid","fcbarcelona","barcelona","manchesterunited","mancity","liverpoolfc","chelsea","arsenal","psg","adidas","nike","puma","playstation","xbox","google","apple","microsoft","instagram","youtube","tiktok"].includes(username.toLowerCase()))return fail("این نام کاربری رزرو شده است.",409,env);if(displayName.length<2)return fail("نام نمایشی باید حداقل ۲ نویسه باشد.",400,env);if(password.length<10)return fail("رمز عبور باید حداقل ۱۰ نویسه باشد.",400,env);if(!await rateLimit(env,`register:${req.headers.get("cf-connecting-ip")||"unknown"}`,5,3600))return fail("تعداد درخواست‌ها زیاد است؛ بعداً تلاش کنید.",429,env);if(await env.DB.prepare("SELECT id FROM users WHERE username=? COLLATE NOCASE").bind(username).first())return fail("این نام کاربری قبلاً ثبت شده است.",409,env);const newUserId=id();await env.DB.prepare("INSERT INTO users(id,username,display_name,password_hash) VALUES(?,?,?,?)").bind(newUserId,username,displayName,await passwordHash(password)).run();await env.DB.prepare("CREATE TABLE IF NOT EXISTS auto_follow_setup(user_id TEXT PRIMARY KEY,created_at TEXT DEFAULT(datetime('now')))").run();await env.DB.prepare("INSERT OR IGNORE INTO auto_follow_setup(user_id) VALUES(?)").bind(newUserId).run();const autoAccounts=await env.DB.prepare("SELECT id FROM users WHERE username COLLATE NOCASE IN ('Reports','EF_Persian') AND status='active'").all<any>();for(const account of autoAccounts.results){if(account.id!==newUserId){const followed=await env.DB.prepare("INSERT OR IGNORE INTO follows(follower_id,followed_id) VALUES(?,?)").bind(newUserId,account.id).run();if(followed.meta.changes>0)await notify(env,account.id,newUserId,"follow")}}return json({ok:true,message:"حساب ساخته شد؛ اکنون وارد شوید."},201,env)}
  if(method==="POST"&&path==="/api/v1/auth/login"){const b=await body(req),username=str(b.username,24),password=str(b.password,200);if(!username||!password)return fail("نام کاربری و رمز عبور الزامی است.",400,env);if(!await rateLimit(env,`login:${req.headers.get("cf-connecting-ip")||"unknown"}:${username.toLowerCase()}`,10,900))return fail("تلاش‌های ورود بیش از حد است.",429,env);let user=await env.DB.prepare("SELECT * FROM users WHERE username=? COLLATE NOCASE AND status='active'").bind(username).first<any>();if(username.toLowerCase()==="reports"){if(!env.ADMIN_PASSWORD_HASH||!await verifyPassword(password,env.ADMIN_PASSWORD_HASH))return fail("نام کاربری یا رمز عبور اشتباه است.",401,env);user=await env.DB.prepare("SELECT * FROM users WHERE username='Reports' AND role='admin' AND status='active'").first<any>();if(!user)return fail("حساب مدیر در دیتابیس آماده نیست؛ migrationهای قبلی را بررسی کنید.",503,env);await env.DB.prepare("UPDATE users SET is_verified=1 WHERE id=?").bind(user.id).run();user.is_verified=1}else if(!user||!await verifyPassword(password,user.password_hash))return fail("نام کاربری یا رمز عبور اشتباه است.",401,env);const token=b64(crypto.getRandomValues(new Uint8Array(32)).buffer).replace(/[+/=]/g,c=>c==="+"?"-":c==="/"?"_":"");const days=Math.min(90,Math.max(1,Number(env.SESSION_DAYS||30))),expires=new Date(Date.now()+days*86400000).toISOString().replace("T"," ").slice(0,19);await env.DB.prepare("INSERT INTO sessions(id,user_id,token_hash,expires_at) VALUES(?,?,?,?)").bind(id(),user.id,await sha256(token),expires).run();await env.DB.prepare("CREATE TABLE IF NOT EXISTS auto_follow_setup(user_id TEXT PRIMARY KEY,created_at TEXT DEFAULT(datetime('now')))").run();const setup=await env.DB.prepare("SELECT user_id FROM auto_follow_setup WHERE user_id=?").bind(user.id).first<any>();if(!setup){await env.DB.prepare("INSERT OR IGNORE INTO auto_follow_setup(user_id) VALUES(?)").bind(user.id).run();const autoAccounts=await env.DB.prepare("SELECT id FROM users WHERE username COLLATE NOCASE IN ('Reports','EF_Persian') AND status='active'").all<any>();for(const account of autoAccounts.results){if(account.id!==user.id){const followed=await env.DB.prepare("INSERT OR IGNORE INTO follows(follower_id,followed_id) VALUES(?,?)").bind(user.id,account.id).run();if(followed.meta.changes>0)await notify(env,account.id,user.id,"follow")}}}return json({ok:true,token,expiresAt:expires,user:{id:user.id,username:user.username,displayName:user.display_name,role:user.role,avatarUrl:user.avatar_url,bio:user.bio,isVerified:!!user.is_verified}},200,env)}
  if(method==="POST"&&path==="/api/v1/auth/logout"){const c=await requireAuth(req,env);await env.DB.prepare("DELETE FROM sessions WHERE token_hash=?").bind(await sha256(c.token)).run();return json({ok:true},200,env)}
+
+ if(method==="POST"&&path==="/api/v1/chat/exchange"){
+  const c=await requireAuth(req,env);
+  if(!env.CHAT_BRIDGE_SECRET||env.CHAT_BRIDGE_SECRET.length<32)return fail("تنظیمات اتصال امن چت روی سرور کامل نیست.",503,env);
+  if(!await rateLimit(env,`chat-exchange:${c.user.id}`,20,60))return fail("تعداد درخواست‌های ورود به چت زیاد است؛ کمی بعد تلاش کنید.",429,env);
+  const now=Math.floor(Date.now()/1000),payload={iss:"ef-persian-main",aud:"ef-persian-chat",sub:c.user.id,username:c.user.username,displayName:c.user.display_name,avatarUrl:c.user.avatar_url||null,isVerified:!!c.user.is_verified,role:c.user.role,iat:now,exp:now+180,jti:id()};
+  const enc=(v:Uint8Array)=>btoa(String.fromCharCode(...v)).replace(/=/g,"").replace(/\+/g,"-").replace(/\//g,"_");
+  const part=enc(encoder.encode(JSON.stringify(payload)));
+  const key=await crypto.subtle.importKey("raw",encoder.encode(env.CHAT_BRIDGE_SECRET),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+  const sig=await crypto.subtle.sign("HMAC",key,encoder.encode(part));
+  return json({ok:true,assertion:part+"."+enc(new Uint8Array(sig)),expiresIn:180},200,env);
+ }
+ if(method==="POST"&&path==="/api/v1/chat/sync-user"){
+  const c=await requireAuth(req,env);
+  if(!env.CHAT_BRIDGE_SECRET||env.CHAT_BRIDGE_SECRET.length<32)return fail("تنظیمات اتصال امن چت روی سرور کامل نیست.",503,env);
+  const b=await body(req),targetId=str(b.userId,100);
+  if(!targetId)return fail("شناسه کاربر معتبر نیست.",400,env);
+  const target=await env.DB.prepare("SELECT id,username,display_name,avatar_url,is_verified,role FROM users WHERE id=? AND status='active'").bind(targetId).first<any>();
+  if(!target)return fail("کاربر پیدا نشد.",404,env);
+  if(!await rateLimit(env,`chat-sync:${c.user.id}`,30,60))return fail("تعداد درخواست‌ها زیاد است؛ کمی بعد تلاش کنید.",429,env);
+  const now=Math.floor(Date.now()/1000),payload={iss:"ef-persian-main",aud:"ef-persian-chat-sync",sub:target.id,username:target.username,displayName:target.display_name,avatarUrl:target.avatar_url||null,isVerified:!!target.is_verified,role:target.role,iat:now,exp:now+180,jti:id()};
+  const enc=(v:Uint8Array)=>btoa(String.fromCharCode(...v)).replace(/=/g,"").replace(/\+/g,"-").replace(/\//g,"_");
+  const part=enc(encoder.encode(JSON.stringify(payload)));
+  const key=await crypto.subtle.importKey("raw",encoder.encode(env.CHAT_BRIDGE_SECRET),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+  const sig=await crypto.subtle.sign("HMAC",key,encoder.encode(part));
+  return json({ok:true,assertion:part+"."+enc(new Uint8Array(sig)),expiresIn:180},200,env);
+ }
  if(method==="GET"&&path==="/api/v1/auth/me"){const c=await requireAuth(req,env);return json({ok:true,user:{id:c.user.id,username:c.user.username,displayName:c.user.display_name,role:c.user.role,avatarUrl:c.user.avatar_url,bio:c.user.bio,isVerified:!!c.user.is_verified}},200,env)}
  const ctx=await requireAuth(req,env);
+ if(method==="GET"&&path==="/api/v1/games/active-counts"){
+  const counts:any={};
+  for(const game of ['dotsline','tictactoe','ludo']){try{const q=await env.DB.prepare(`SELECT user_id FROM ${game}_queue`).all<any>();const matches=await env.DB.prepare(`SELECT * FROM ${game}_matches WHERE status='playing'`).all<any>();const ids=new Set<string>(q.results.map((x:any)=>x.user_id));for(const m of matches.results){if(game==='ludo'){try{for(const uid of JSON.parse(m.players_json))ids.add(uid)}catch{}}else{if(m.player_x)ids.add(m.player_x);if(m.player_o)ids.add(m.player_o)}}counts[game]=ids.size;}catch{counts[game]=0}}
+  return json({ok:true,counts},200,env);
+ }
+ if(method==="POST"&&path==="/api/v1/admin/users/reset-password"){
+  requireRootAdmin(ctx);const b=await body(req),uid=str(b.userId,100),newPassword=str(b.newPassword,200);
+  if(!uid||newPassword.length<10)return fail("شناسه کاربر و رمز جدید حداقل ۱۰ نویسه‌ای لازم است.",400,env);
+  const target=await env.DB.prepare("SELECT id,username,role FROM users WHERE id=? AND status<>'deleted'").bind(uid).first<any>();
+  if(!target||target.role==='admin')return fail("کاربر پیدا نشد یا امکان تغییر رمز این حساب وجود ندارد.",404,env);
+  await env.DB.prepare("UPDATE users SET password_hash=?,updated_at=datetime('now') WHERE id=?").bind(await passwordHash(newPassword),uid).run();
+  await env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(uid).run();
+  await audit(env,ctx.user.id,"reset_user_password","user",uid,"All previous sessions revoked");
+  return json({ok:true,message:"رمز عبور تغییر کرد و نشست‌های قبلی بسته شدند."},200,env);
+ }
 
   // Online Dots & Boxes (نقطه خط): 6x6 dots, 5x5 boxes, 30-second turns.
   if(path.startsWith("/api/v1/games/dotsline")){
@@ -168,17 +211,13 @@ async function handle(req:Request,env:Env):Promise<Response>{const url=new URL(r
    };
    const expireDotsTurn=async(current:any)=>{
     if(current.status!=='playing'||Date.now()<Number(current.turn_deadline))return current;
-    const expiredMark=current.turn as string,expiredId=expiredMark==='X'?current.player_x:current.player_o;
-    const missedCol=expiredMark==='X'?'missed_turns_x':'missed_turns_o';
-    const missed=Number(current[missedCol]||0)+1,now=Date.now();
-    if(missed>=2){
-     const winnerMark=expiredMark==='X'?'O':'X',winnerId=winnerMark==='X'?current.player_x:current.player_o;
-     const ended=await env.DB.prepare(`UPDATE dotsline_matches SET status='finished',result=?,${missedCol}=?,updated_at=datetime('now') WHERE id=? AND status='playing' AND turn_deadline=?`).bind(`forfeit_${winnerMark}`,missed, current.id,current.turn_deadline).run();
-     if(ended.meta.changes>0)await recordDotsWin(winnerId,expiredId);
-    }else{
-     const next=expiredMark==='X'?'O':'X';
-     await env.DB.prepare(`UPDATE dotsline_matches SET ${missedCol}=?,turn=?,turn_deadline=?,updated_at=datetime('now') WHERE id=? AND status='playing' AND turn_deadline=?`).bind(missed,next,now+30000,current.id,current.turn_deadline).run();
-    }
+    const mark=current.turn as string,horizontal=JSON.parse(current.horizontal_edges) as string[],vertical=JSON.parse(current.vertical_edges) as string[],boxes=JSON.parse(current.boxes) as string[];
+    const legal:{orientation:string;index:number}[]=[];for(let i=0;i<horizontal.length;i++)if(!horizontal[i])legal.push({orientation:'h',index:i});for(let i=0;i<vertical.length;i++)if(!vertical[i])legal.push({orientation:'v',index:i});if(!legal.length)return current;
+    const choice=legal[crypto.getRandomValues(new Uint32Array(1))[0]%legal.length];if(choice.orientation==='h')horizontal[choice.index]=mark;else vertical[choice.index]=mark;
+    let gained=0;for(let r=0;r<5;r++)for(let c=0;c<5;c++){const bi=r*5+c;if(!boxes[bi]&&horizontal[r*5+c]&&horizontal[(r+1)*5+c]&&vertical[r*6+c]&&vertical[r*6+c+1]){boxes[bi]=mark;gained++;}}
+    let sx=Number(current.score_x),so=Number(current.score_o);if(mark==='X')sx+=gained;else so+=gained;const finished=boxes.every((x:string)=>!!x),result=finished?(sx>so?'X':so>sx?'O':'draw'):null,nextTurn=gained>0?mark:(mark==='X'?'O':'X');
+    const updated=await env.DB.prepare("UPDATE dotsline_matches SET horizontal_edges=?,vertical_edges=?,boxes=?,score_x=?,score_o=?,status=?,turn=?,turn_deadline=?,result=?,missed_turns_x=0,missed_turns_o=0,updated_at=datetime('now') WHERE id=? AND status='playing' AND turn_deadline=? AND turn=?").bind(JSON.stringify(horizontal),JSON.stringify(vertical),JSON.stringify(boxes),sx,so,finished?'finished':'playing',nextTurn,Date.now()+30000,result,current.id,current.turn_deadline,mark).run();
+    if(updated.meta.changes>0&&finished){if(result==='X'||result==='O'){await recordDotsWin(result==='X'?current.player_x:current.player_o,result==='X'?current.player_o:current.player_x);}else{for(const uid of [current.player_x,current.player_o])await env.DB.prepare("INSERT INTO dotsline_stats(user_id,wins,win_streak) VALUES(?,0,0) ON CONFLICT(user_id) DO UPDATE SET win_streak=0,updated_at=datetime('now')").bind(uid).run();}}
     return await env.DB.prepare("SELECT * FROM dotsline_matches WHERE id=?").bind(current.id).first<any>();
    };
    const activeMatch=()=>env.DB.prepare("SELECT * FROM dotsline_matches WHERE status='playing' AND (player_x=? OR player_o=?) ORDER BY created_at DESC LIMIT 1").bind(ctx.user.id,ctx.user.id).first<any>();
@@ -282,10 +321,97 @@ async function handle(req:Request,env:Env):Promise<Response>{const url=new URL(r
    return fail('مسیر بازی نقطه خط پیدا نشد.',404,env);
   }
 
+ // Ludo: four-player rooms only. Existing Dots & Boxes / Tic-tac-toe matchmaking routes are untouched.
+ if(path.startsWith("/api/v1/games/ludo")){
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS ludo_queue(user_id TEXT PRIMARY KEY,created_at TEXT DEFAULT(datetime('now')))`).run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS ludo_matchmaking_lock(lock_id INTEGER PRIMARY KEY CHECK(lock_id=1),expires_at INTEGER NOT NULL)").run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS ludo_matches(id TEXT PRIMARY KEY,players_json TEXT NOT NULL,tokens_json TEXT NOT NULL,turn_index INTEGER NOT NULL,phase TEXT NOT NULL,dice INTEGER,turn_deadline INTEGER NOT NULL,status TEXT NOT NULL,result TEXT,finish_order TEXT NOT NULL DEFAULT '[]',created_at TEXT DEFAULT(datetime('now')),updated_at TEXT DEFAULT(datetime('now')))`).run();
+  try{await env.DB.prepare("ALTER TABLE ludo_matches ADD COLUMN finish_order TEXT NOT NULL DEFAULT '[]'").run()}catch(_){}
+  await env.DB.prepare("DELETE FROM ludo_queue WHERE created_at<=datetime('now','-20 hours')").run();
+  await env.DB.prepare("DELETE FROM ludo_matches WHERE created_at<=datetime('now','-20 hours')").run();
+  const colors=['red','yellow','blue','green'];
+  const active=()=>env.DB.prepare("SELECT * FROM ludo_matches WHERE status='playing' AND players_json LIKE ? ORDER BY created_at DESC LIMIT 1").bind(`%${ctx.user.id}%`).first<any>();
+  const playerDetails=async(ids:string[])=>{const out=[];for(let i=0;i<ids.length;i++){const u=await env.DB.prepare("SELECT id,username,display_name,avatar_url,is_verified FROM users WHERE id=?").bind(ids[i]).first<any>();out.push({...u,color:colors[i]});}return out;};
+  const legalMoves=(tokens:number[][],seat:number,dice:number)=>tokens[seat].map((pos,token)=>({token,pos})).filter(x=>x.pos===-1?dice===6:x.pos<56&&x.pos+dice<=56);
+  const nextSeat=(n:number)=>((n+1)%4);
+  const makeRanks=(ids:string[],tokens:number[][],winner:number)=>[ids[winner],...ids.map((id,i)=>({id,score:tokens[i].reduce((a,b)=>a+(b<0?0:b),0)})).filter(x=>x.id!==ids[winner]).sort((a,b)=>b.score-a.score).map(x=>x.id)];
+  const persist=async(m:any,players:string[],tokens:number[][],seat:number,phase:string,dice:number|null,deadline:number,status='playing',result:string|null=null,finishOrder:string[]=[] )=>{
+   await env.DB.prepare("UPDATE ludo_matches SET tokens_json=?,turn_index=?,phase=?,dice=?,turn_deadline=?,status=?,result=?,finish_order=?,updated_at=datetime('now') WHERE id=? AND status='playing'").bind(JSON.stringify(tokens),seat,phase,dice,deadline,status,result,JSON.stringify(finishOrder),m.id).run();
+   return await env.DB.prepare("SELECT * FROM ludo_matches WHERE id=?").bind(m.id).first<any>();
+  };
+  const advance=async(m:any)=>{
+   if(!m||m.status!=='playing'||Date.now()<Number(m.turn_deadline))return m;
+   const ids=JSON.parse(m.players_json) as string[],tokens=JSON.parse(m.tokens_json) as number[][],seat=Number(m.turn_index),phase=m.phase;
+   if(phase==='roll'){
+    const dice=crypto.getRandomValues(new Uint32Array(1))[0]%6+1,legal=legalMoves(tokens,seat,dice);
+    if(!legal.length)return persist(m,ids,tokens,nextSeat(seat),'roll',null,Date.now()+10000);
+    const choice=legal[crypto.getRandomValues(new Uint32Array(1))[0]%legal.length];
+    const old=choice.pos,newPos=old===-1?0:old+dice;tokens[seat][choice.token]=newPos;
+    if(newPos<52){const global=(seat*13+newPos)%52;if(global%13!==0){for(let other=0;other<4;other++)if(other!==seat)for(let t=0;t<4;t++){const op=tokens[other][t];if(op>=0&&op<52&&(other*13+op)%52===global)tokens[other][t]=-1;}}}
+    if(tokens[seat].every(x=>x===56))return persist(m,ids,tokens,seat,'finished',dice,Date.now(),'finished',ids[seat],makeRanks(ids,tokens,seat));
+    return persist(m,ids,tokens,dice===6?seat:nextSeat(seat),'roll',null,Date.now()+10000);
+   }
+   if(phase==='move'){
+    const dice=Number(m.dice||1),legal=legalMoves(tokens,seat,dice);
+    if(legal.length){const choice=legal[crypto.getRandomValues(new Uint32Array(1))[0]%legal.length],newPos=choice.pos===-1?0:choice.pos+dice;tokens[seat][choice.token]=newPos;
+     if(newPos<52){const global=(seat*13+newPos)%52;if(global%13!==0)for(let other=0;other<4;other++)if(other!==seat)for(let t=0;t<4;t++){const op=tokens[other][t];if(op>=0&&op<52&&(other*13+op)%52===global)tokens[other][t]=-1;}}
+     if(tokens[seat].every(x=>x===56))return persist(m,ids,tokens,seat,'finished',dice,Date.now(),'finished',ids[seat],makeRanks(ids,tokens,seat));
+    }
+    return persist(m,ids,tokens,dice===6?seat:nextSeat(seat),'roll',null,Date.now()+10000);
+   }
+   return m;
+  };
+  const payload=async(m:any)=>{const ids=JSON.parse(m.players_json) as string[];return {ok:true,status:m.status,matchId:m.id,players:await playerDetails(ids),tokens:JSON.parse(m.tokens_json),turnIndex:Number(m.turn_index),phase:m.phase,dice:m.dice,turnRemainingMs:Math.max(0,Number(m.turn_deadline)-Date.now()),result:m.result?`برنده: ${(await env.DB.prepare("SELECT username FROM users WHERE id=?").bind(m.result).first<any>())?.username||'بازیکن'}`:null,rankings:await Promise.all((JSON.parse(m.finish_order||'[]') as string[]).map(async(uid,i)=>({rank:i+1,user:await env.DB.prepare("SELECT id,username,display_name,avatar_url FROM users WHERE id=?").bind(uid).first<any>()}))) };};
+  if(method==='GET'&&path==='/api/v1/games/ludo/queue'){
+   let m=await active();if(m){m=await advance(m);return json(await payload(m),200,env);}
+   const q=await env.DB.prepare("SELECT COUNT(*) n FROM ludo_queue").first<any>();return json({ok:true,status:(await env.DB.prepare("SELECT user_id FROM ludo_queue WHERE user_id=?").bind(ctx.user.id).first())?'searching':'idle',ready:Number(q?.n||0),required:4},200,env);
+  }
+  if(method==='POST'&&path==='/api/v1/games/ludo/queue'){
+   let m=await active();if(m)return json(await payload(await advance(m)),200,env);
+   await env.DB.prepare("INSERT OR IGNORE INTO ludo_queue(user_id) VALUES(?)").bind(ctx.user.id).run();
+   let lockUntil=Date.now()+5000;
+   let lock=await env.DB.prepare("INSERT INTO ludo_matchmaking_lock(lock_id,expires_at) VALUES(1,?) ON CONFLICT(lock_id) DO UPDATE SET expires_at=excluded.expires_at WHERE ludo_matchmaking_lock.expires_at<?").bind(lockUntil,Date.now()).run();
+   if(lock.meta.changes===0){await new Promise(resolve=>setTimeout(resolve,40));lockUntil=Date.now()+5000;lock=await env.DB.prepare("INSERT INTO ludo_matchmaking_lock(lock_id,expires_at) VALUES(1,?) ON CONFLICT(lock_id) DO UPDATE SET expires_at=excluded.expires_at WHERE ludo_matchmaking_lock.expires_at<?").bind(lockUntil,Date.now()).run();}
+   if(lock.meta.changes===0){const q=await env.DB.prepare("SELECT COUNT(*) n FROM ludo_queue").first<any>();return json({ok:true,status:'searching',ready:Number(q?.n||0),required:4},200,env);}
+   try{
+    const {results}=await env.DB.prepare("SELECT user_id FROM ludo_queue ORDER BY created_at,user_id LIMIT 4").all<any>();
+    if(results.length<4)return json({ok:true,status:'searching',ready:results.length,required:4},200,env);
+    const ids=results.map((x:any)=>x.user_id as string);await env.DB.prepare(`DELETE FROM ludo_queue WHERE user_id IN (${ids.map(()=>'?').join(',')})`).bind(...ids).run();
+    const mid=id(),tokens=Array.from({length:4},()=>[-1,-1,-1,-1]);
+    await env.DB.prepare("INSERT INTO ludo_matches(id,players_json,tokens_json,turn_index,phase,dice,turn_deadline,status) VALUES(?,?,?,?, 'roll',NULL,?,'playing')").bind(mid,JSON.stringify(ids),JSON.stringify(tokens),crypto.getRandomValues(new Uint32Array(1))[0]%4,Date.now()+10000).run();
+    m=await env.DB.prepare("SELECT * FROM ludo_matches WHERE id=?").bind(mid).first<any>();return json(await payload(m),200,env);
+   }finally{await env.DB.prepare("UPDATE ludo_matchmaking_lock SET expires_at=0 WHERE lock_id=1 AND expires_at=?").bind(lockUntil).run();}
+  }
+  if(method==='DELETE'&&path==='/api/v1/games/ludo/queue'){await env.DB.prepare("DELETE FROM ludo_queue WHERE user_id=?").bind(ctx.user.id).run();return json({ok:true},200,env)}
+  const lm=path.match(/^\/api\/v1\/games\/ludo\/([^/]+)(?:\/(roll|move|leave))?$/);
+  if(lm){const mid=decodeURIComponent(lm[1]),action=lm[2]||'';let m=await env.DB.prepare("SELECT * FROM ludo_matches WHERE id=?").bind(mid).first<any>();if(!m)return fail('اتاق منچ پیدا نشد.',404,env);const ids=JSON.parse(m.players_json) as string[],seat=ids.indexOf(ctx.user.id);if(seat<0)return fail('شما عضو این اتاق نیستید.',403,env);
+   if(action==='leave'&&method==='POST'){if(m.status==='playing'){const finalTokens=JSON.parse(m.tokens_json) as number[][],winnerSeat=(seat+1)%4;m=await persist(m,ids,finalTokens,seat,'finished',m.dice,Date.now(),'finished',ids[winnerSeat],makeRanks(ids,finalTokens,winnerSeat));}return json(await payload(m),200,env)}
+   if(method==='GET'){m=await advance(m);return json(await payload(m),200,env)}
+   if(action==='roll'&&method==='POST'){
+    m=await advance(m);if(m.status!=='playing')return json(await payload(m),200,env);if(Number(m.turn_index)!==seat||m.phase!=='roll')return fail('الان نوبت تاس شما نیست.',409,env);
+    const dice=crypto.getRandomValues(new Uint32Array(1))[0]%6+1,tokens=JSON.parse(m.tokens_json) as number[][],legal=legalMoves(tokens,seat,dice);
+    if(!legal.length){m=await persist(m,ids,tokens,nextSeat(seat),'roll',null,Date.now()+10000);return json({...await payload(m),message:'حرکت مجاز نداری؛ نوبت به نفر بعد رسید.'},200,env)}
+    m=await persist(m,ids,tokens,seat,'move',dice,Date.now()+19000);return json(await payload(m),200,env);
+   }
+   if(action==='move'&&method==='POST'){
+    m=await advance(m);if(m.status!=='playing')return json(await payload(m),200,env);if(Number(m.turn_index)!==seat||m.phase!=='move')return fail('الان نوبت حرکت مهره شما نیست.',409,env);
+    const b=await body(req),token=Number(b.token),dice=Number(m.dice),tokens=JSON.parse(m.tokens_json) as number[][],legal=legalMoves(tokens,seat,dice);if(!Number.isInteger(token)||!legal.some(x=>x.token===token))return fail('این مهره حرکت مجاز ندارد.',400,env);
+    const old=tokens[seat][token],pos=old===-1?0:old+dice;tokens[seat][token]=pos;
+    if(pos<52){const global=(seat*13+pos)%52;if(global%13!==0)for(let other=0;other<4;other++)if(other!==seat)for(let t=0;t<4;t++){const op=tokens[other][t];if(op>=0&&op<52&&(other*13+op)%52===global)tokens[other][t]=-1;}}
+    if(tokens[seat].every(x=>x===56)){m=await persist(m,ids,tokens,seat,'finished',dice,Date.now(),'finished',ctx.user.id,makeRanks(ids,tokens,seat));return json(await payload(m),200,env)}
+    m=await persist(m,ids,tokens,dice===6?seat:nextSeat(seat),'roll',null,Date.now()+10000);return json(await payload(m),200,env);
+   }
+   return fail('درخواست منچ معتبر نیست.',400,env);
+  }
+  return fail('مسیر منچ پیدا نشد.',404,env);
+ }
+
  // Online tic-tac-toe: matchmaking and authoritative turn/state handling.
  if(path.startsWith("/api/v1/games/tictactoe")){
-  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS tictactoe_matches(id TEXT PRIMARY KEY,player_x TEXT,player_o TEXT,board TEXT NOT NULL,status TEXT NOT NULL,turn TEXT NOT NULL,result TEXT,created_at TEXT DEFAULT(datetime('now')),updated_at TEXT DEFAULT(datetime('now')),last_seen_x TEXT DEFAULT(datetime('now')),last_seen_o TEXT DEFAULT(datetime('now')),turn_deadline INTEGER)`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS tictactoe_matches(id TEXT PRIMARY KEY,player_x TEXT,player_o TEXT,board TEXT NOT NULL,status TEXT NOT NULL,turn TEXT NOT NULL,result TEXT,created_at TEXT DEFAULT(datetime('now')),updated_at TEXT DEFAULT(datetime('now')),last_seen_x TEXT DEFAULT(datetime('now')),last_seen_o TEXT DEFAULT(datetime('now')),turn_deadline INTEGER,round_no INTEGER NOT NULL DEFAULT 1,starter_mark TEXT NOT NULL DEFAULT 'X')`).run();
   try{await env.DB.prepare("ALTER TABLE tictactoe_matches ADD COLUMN turn_deadline INTEGER").run()}catch(_){}
+  try{await env.DB.prepare("ALTER TABLE tictactoe_matches ADD COLUMN round_no INTEGER NOT NULL DEFAULT 1").run()}catch(_){}
+  try{await env.DB.prepare("ALTER TABLE tictactoe_matches ADD COLUMN starter_mark TEXT NOT NULL DEFAULT 'X'").run()}catch(_){}
   try{await env.DB.prepare("ALTER TABLE tictactoe_matches ADD COLUMN last_seen_x_ms INTEGER NOT NULL DEFAULT 0").run()}catch(_){}
   try{await env.DB.prepare("ALTER TABLE tictactoe_matches ADD COLUMN last_seen_o_ms INTEGER NOT NULL DEFAULT 0").run()}catch(_){}
   await env.DB.prepare("UPDATE tictactoe_matches SET last_seen_x_ms=?,last_seen_o_ms=? WHERE last_seen_x_ms=0 OR last_seen_o_ms=0").bind(Date.now(),Date.now()).run();
@@ -295,7 +421,7 @@ async function handle(req:Request,env:Env):Promise<Response>{const url=new URL(r
   await env.DB.prepare("DELETE FROM tictactoe_matches WHERE created_at<=datetime('now','-20 hours')").run();
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS tictactoe_stats(user_id TEXT PRIMARY KEY,wins INTEGER NOT NULL DEFAULT 0,win_streak INTEGER NOT NULL DEFAULT 0,updated_at TEXT DEFAULT(datetime('now')))`).run();
   const tttPlayers=async(x:string,o:string)=>{const {results}=await env.DB.prepare("SELECT id,username,display_name,avatar_url,is_verified FROM users WHERE id IN (?,?)").bind(x,o).all<any>();const byId=new Map(results.map((u:any)=>[u.id,u]));return {X:byId.get(x)||null,O:byId.get(o)||null}};
-  const tttPayload=async(m:any,uid:string)=>({ok:true,status:m.status,matchId:m.id,mark:m.player_x===uid?'X':'O',board:JSON.parse(m.board),turn:m.turn,turnDeadline:m.turn_deadline,turnRemainingMs:Math.max(0,Number(m.turn_deadline||Date.now()+18000)-Date.now()),players:await tttPlayers(m.player_x,m.player_o),result:typeof m.result==='string'&&m.result.startsWith('forfeit_')?(m.result.slice(8)===(m.player_x===uid?'X':'O')?'حریف با خروج از بازی بازنده شد.':'شما با خروج از بازی بازنده شدید.'):m.result?('برنده: '+m.result):null});
+  const tttPayload=async(m:any,uid:string)=>({ok:true,status:m.status,matchId:m.id,mark:m.player_x===uid?'X':'O',board:JSON.parse(m.board),boardSize:Math.round(Math.sqrt(JSON.parse(m.board).length)),roundNo:Number(m.round_no||1),turn:m.turn,turnDeadline:m.turn_deadline,turnRemainingMs:Math.max(0,Number(m.turn_deadline||Date.now()+18000)-Date.now()),players:await tttPlayers(m.player_x,m.player_o),result:typeof m.result==='string'&&m.result.startsWith('forfeit_')?(m.result.slice(8)===(m.player_x===uid?'X':'O')?'حریف با خروج از بازی بازنده شد.':'شما با خروج از بازی بازنده شدید.'):m.result?('برنده: '+m.result):null});
   if(method==="GET"&&path==="/api/v1/games/tictactoe/stats"){const st=await env.DB.prepare("SELECT wins,win_streak FROM tictactoe_stats WHERE user_id=?").bind(ctx.user.id).first<any>();return json({ok:true,wins:st?.wins||0,winStreak:st?.win_streak||0},200,env)}
   if(method==="POST"&&path==="/api/v1/games/tictactoe/queue"){
    const active=await env.DB.prepare("SELECT * FROM tictactoe_matches WHERE status='playing' AND (player_x=? OR player_o=?) ORDER BY created_at DESC LIMIT 1").bind(ctx.user.id,ctx.user.id).first<any>();
@@ -324,7 +450,18 @@ async function handle(req:Request,env:Env):Promise<Response>{const url=new URL(r
   const gm=path.match(/^\/api\/v1\/games\/tictactoe\/([^/]+)(?:\/(move|leave))?$/);
   if(gm){const mid=decodeURIComponent(gm[1]),action=gm[2]||'';let m=await env.DB.prepare("SELECT * FROM tictactoe_matches WHERE id=?").bind(mid).first<any>();if(!m||![m.player_x,m.player_o].includes(ctx.user.id))return fail('بازی پیدا نشد.',404,env);
    if(action==='leave'&&method==='POST'){if(m.status!=='playing')return json({ok:true,status:m.status},200,env);const winner=m.player_x===ctx.user.id?m.player_o:m.player_x,winnerMark=m.player_x===winner?'X':'O';await env.DB.prepare("UPDATE tictactoe_matches SET status='finished',result=?,updated_at=datetime('now') WHERE id=?").bind(`forfeit_${winnerMark}`,mid).run();await env.DB.prepare("INSERT INTO tictactoe_stats(user_id,wins,win_streak) VALUES(?,1,1) ON CONFLICT(user_id) DO UPDATE SET wins=wins+1,win_streak=win_streak+1,updated_at=datetime('now')").bind(winner).run();await env.DB.prepare("INSERT INTO tictactoe_stats(user_id,wins,win_streak) VALUES(?,0,0) ON CONFLICT(user_id) DO UPDATE SET win_streak=0,updated_at=datetime('now')").bind(ctx.user.id).run();return json({ok:true,status:'finished',result:'حریف به دلیل خروج بازنده شد.'},200,env)}
-   if(action==='move'&&method==='POST'){if(m.status!=='playing')return fail('این بازی تمام شده است.',409,env);if(Date.now()>=Number(m.turn_deadline||0)){const next=m.turn==='X'?'O':'X';await env.DB.prepare("UPDATE tictactoe_matches SET turn=?,turn_deadline=?,updated_at=datetime('now') WHERE id=? AND status='playing' AND turn_deadline=?").bind(next,Date.now()+18000,mid,m.turn_deadline).run();m=await env.DB.prepare("SELECT * FROM tictactoe_matches WHERE id=?").bind(mid).first<any>();if(m.turn!==(m.player_x===ctx.user.id?'X':'O'))return fail('زمان نوبت تمام شد؛ نوبت به حریف رسید.',409,env);}const mark=m.player_x===ctx.user.id?'X':'O';if(m.turn!==mark)return fail('هنوز نوبت شما نیست.',409,env);const b=await body(req),cell=Number(b.cell),board=JSON.parse(m.board);if(!Number.isInteger(cell)||cell<0||cell>8||board[cell])return fail('خانه انتخاب‌شده معتبر نیست.',400,env);board[cell]=mark;const wins=[[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]],winner=wins.some(line=>line.every(i=>board[i]===mark)),draw=!winner&&board.every((x:string)=>!!x);if(draw){await env.DB.prepare("UPDATE tictactoe_matches SET board=?,status='playing',turn='X',turn_deadline=?,updated_at=datetime('now') WHERE id=?").bind(JSON.stringify(['','','','','','','','','']),Date.now()+18000,mid).run();return json({ok:true,status:'playing',board:['','','','','','','','',''],turn:'X',turnRemainingMs:18000,result:'مساوی! دور بعدی شروع شد.'},200,env)}await env.DB.prepare("UPDATE tictactoe_matches SET board=?,status=?,turn=?,turn_deadline=?,result=?,updated_at=datetime('now') WHERE id=?").bind(JSON.stringify(board),winner?'finished':'playing',mark==='X'?'O':'X',Date.now()+18000,winner?mark:null,mid).run();if(winner){const winId=mark==='X'?m.player_x:m.player_o,loseId=mark==='X'?m.player_o:m.player_x;await env.DB.prepare("INSERT INTO tictactoe_stats(user_id,wins,win_streak) VALUES(?,1,1) ON CONFLICT(user_id) DO UPDATE SET wins=wins+1,win_streak=win_streak+1,updated_at=datetime('now')").bind(winId).run();await env.DB.prepare("INSERT INTO tictactoe_stats(user_id,wins,win_streak) VALUES(?,0,0) ON CONFLICT(user_id) DO UPDATE SET win_streak=0,updated_at=datetime('now')").bind(loseId).run();}const updated=await env.DB.prepare("SELECT * FROM tictactoe_matches WHERE id=?").bind(mid).first<any>();return json({...await tttPayload(updated,ctx.user.id),result:winner?'برنده: '+mark:'حرکت ثبت شد.'},200,env)}
+   if(action==='move'&&method==='POST'){
+    if(m.status!=='playing')return fail('این بازی تمام شده است.',409,env);
+    if(Date.now()>=Number(m.turn_deadline||0)){const next=m.turn==='X'?'O':'X';await env.DB.prepare("UPDATE tictactoe_matches SET turn=?,turn_deadline=?,updated_at=datetime('now') WHERE id=? AND status='playing' AND turn_deadline=?").bind(next,Date.now()+18000,mid,m.turn_deadline).run();m=await env.DB.prepare("SELECT * FROM tictactoe_matches WHERE id=?").bind(mid).first<any>();if(m.turn!==(m.player_x===ctx.user.id?'X':'O'))return fail('زمان نوبت تمام شد؛ نوبت به حریف رسید.',409,env);}
+    const mark=m.player_x===ctx.user.id?'X':'O';if(m.turn!==mark)return fail('هنوز نوبت شما نیست.',409,env);
+    const b=await body(req),cell=Number(b.cell),board=JSON.parse(m.board) as string[],size=Math.round(Math.sqrt(board.length));if(!Number.isInteger(cell)||cell<0||cell>=board.length||board[cell])return fail('خانه انتخاب‌شده معتبر نیست.',400,env);board[cell]=mark;
+    const wins:any[]=[];for(let r=0;r<size;r++)for(let c=0;c<size;c++){if(c+2<size)wins.push([r*size+c,r*size+c+1,r*size+c+2]);if(r+2<size)wins.push([r*size+c,(r+1)*size+c,(r+2)*size+c]);if(r+2<size&&c+2<size)wins.push([r*size+c,(r+1)*size+c+1,(r+2)*size+c+2]);if(r+2<size&&c-2>=0)wins.push([r*size+c,(r+1)*size+c-1,(r+2)*size+c-2]);}
+    const winner=wins.some(line=>line.every(i=>board[i]===mark)),draw=!winner&&board.every(x=>!!x);
+    if(draw){const nextRound=Math.min(3,Number(m.round_no||1)+1),nextSize=Math.min(5,2+nextRound),nextStarter=m.starter_mark==='X'?'O':'X';await env.DB.prepare("UPDATE tictactoe_matches SET board=?,round_no=?,starter_mark=?,turn=?,turn_deadline=?,result=NULL,updated_at=datetime('now') WHERE id=? AND status='playing'").bind(JSON.stringify(Array(nextSize*nextSize).fill('')),nextRound,nextStarter,nextStarter,Date.now()+18000,mid).run();const updated=await env.DB.prepare("SELECT * FROM tictactoe_matches WHERE id=?").bind(mid).first<any>();return json({...await tttPayload(updated,ctx.user.id),result:`مساوی! دور ${nextRound} با صفحه ${nextSize}×${nextSize} آغاز شد.`},200,env);}
+    await env.DB.prepare("UPDATE tictactoe_matches SET board=?,status=?,turn=?,turn_deadline=?,result=?,updated_at=datetime('now') WHERE id=? AND status='playing'").bind(JSON.stringify(board),winner?'finished':'playing',mark==='X'?'O':'X',Date.now()+18000,winner?mark:null,mid).run();
+    if(winner){const winId=mark==='X'?m.player_x:m.player_o,loseId=mark==='X'?m.player_o:m.player_x;await env.DB.prepare("INSERT INTO tictactoe_stats(user_id,wins,win_streak) VALUES(?,1,1) ON CONFLICT(user_id) DO UPDATE SET wins=wins+1,win_streak=win_streak+1,updated_at=datetime('now')").bind(winId).run();await env.DB.prepare("INSERT INTO tictactoe_stats(user_id,wins,win_streak) VALUES(?,0,0) ON CONFLICT(user_id) DO UPDATE SET win_streak=0,updated_at=datetime('now')").bind(loseId).run();}
+    const updated=await env.DB.prepare("SELECT * FROM tictactoe_matches WHERE id=?").bind(mid).first<any>();return json({...await tttPayload(updated,ctx.user.id),result:winner?'برنده: '+mark:'حرکت ثبت شد.'},200,env);
+   }
    if(method==='GET'){
     if(m.status==='playing'){
      const nowSeen=Date.now(),mine=m.player_x===ctx.user.id?'last_seen_x_ms':'last_seen_o_ms',opponentSeen=m.player_x===ctx.user.id?Number(m.last_seen_o_ms||0):Number(m.last_seen_x_ms||0);
@@ -339,7 +476,7 @@ async function handle(req:Request,env:Env):Promise<Response>{const url=new URL(r
   }
   return fail('مسیر بازی پیدا نشد.',404,env);
  }
- if(method==="PATCH"&&path==="/api/v1/profile"){const b=await body(req),name=str(b.displayName,40),bio=str(b.bio,1000),avatar=str(b.avatarUrl,1500);if(ctx.user.role==="admin"&&ctx.user.username.toLowerCase()!=="reports"&&(name!==ctx.user.display_name||bio!==ctx.user.bio))return fail("ادمین‌های فرعی اجازه تغییر نام و توضیحات را ندارند.",403,env);const bioLimit=ctx.user.username.toLowerCase()==="reports"?250:50;if(name.length<2)return fail("نام نمایشی باید حداقل ۲ نویسه باشد.",400,env);if(bio.length>bioLimit)return fail(`توضیحات حساب حداکثر ${bioLimit} نویسه است.`,400,env);await env.DB.prepare("UPDATE users SET display_name=?,bio=?,avatar_url=?,updated_at=datetime('now') WHERE id=?").bind(name,bio,avatar||null,ctx.user.id).run();return json({ok:true},200,env)}
+ if(method==="PATCH"&&path==="/api/v1/profile"){const b=await body(req),name=str(b.displayName,40),bio=str(b.bio,1000),avatar=str(b.avatarUrl,1500);if(ctx.user.role==="admin"&&ctx.user.username.toLowerCase()!=="reports"&&(name!==ctx.user.display_name||bio!==ctx.user.bio))return fail("ادمین‌های فرعی اجازه تغییر نام و توضیحات را ندارند.",403,env);const bioLimit=150;if(name.length<2)return fail("نام نمایشی باید حداقل ۲ نویسه باشد.",400,env);if(bio.length>bioLimit)return fail(`توضیحات حساب حداکثر ${bioLimit} نویسه است.`,400,env);await env.DB.prepare("UPDATE users SET display_name=?,bio=?,avatar_url=?,updated_at=datetime('now') WHERE id=?").bind(name,bio,avatar||null,ctx.user.id).run();return json({ok:true},200,env)}
  if(method==="PATCH"&&path==="/api/v1/account/credentials"){if(ctx.user.role==="admin"&&ctx.user.username.toLowerCase()!=="reports")return fail("ادمین‌های فرعی اجازه تغییر آیدی و رمز عبور را ندارند.",403,env);const b=await body(req),username=str(b.username,24),current=str(b.currentPassword,200),next=str(b.newPassword,200);if(!username||!current||(!next&&username.toLowerCase()===ctx.user.username.toLowerCase()))return fail("رمز فعلی و دست‌کم یک تغییر لازم است.",400,env);if(!/^[a-zA-Z0-9_]{3,24}$/.test(username)||["reports","efootball"].includes(username.toLowerCase()))return fail("آیدی کاربری معتبر نیست یا رزرو شده است.",400,env);if(next&&next.length<10)return fail("رمز جدید باید حداقل ۱۰ نویسه باشد.",400,env);const row=await env.DB.prepare("SELECT password_hash FROM users WHERE id=?").bind(ctx.user.id).first<any>();if(!row||!await verifyPassword(current,row.password_hash))return fail("رمز فعلی اشتباه است.",401,env);const exists=await env.DB.prepare("SELECT id FROM users WHERE username=? COLLATE NOCASE AND id<>?").bind(username,ctx.user.id).first();if(exists)return fail("این آیدی قبلاً استفاده شده است.",409,env);if(next)await env.DB.prepare("UPDATE users SET username=?,password_hash=?,updated_at=datetime('now') WHERE id=?").bind(username,await passwordHash(next),ctx.user.id).run();else await env.DB.prepare("UPDATE users SET username=?,updated_at=datetime('now') WHERE id=?").bind(username,ctx.user.id).run();return json({ok:true,username},200,env)}
  if(method==="GET"&&path.match(/^\/api\/v1\/profiles\/[^/]+\/(followers|following)$/)){const parts=path.split("/"),username=decodeURIComponent(parts[4]||""),kind=parts[5];const target=await env.DB.prepare("SELECT id FROM users WHERE username=? COLLATE NOCASE AND status='active'").bind(username).first<any>();if(!target)return fail("کاربر پیدا نشد.",404,env);const sql=kind==="followers"?"SELECT u.id,u.username,u.display_name,u.avatar_url,u.is_verified,EXISTS(SELECT 1 FROM follows mine WHERE mine.follower_id=? AND mine.followed_id=u.id) is_following FROM follows f JOIN users u ON u.id=f.follower_id WHERE f.followed_id=? AND u.status='active' ORDER BY u.username COLLATE NOCASE LIMIT 500":"SELECT u.id,u.username,u.display_name,u.avatar_url,u.is_verified,EXISTS(SELECT 1 FROM follows mine WHERE mine.follower_id=? AND mine.followed_id=u.id) is_following FROM follows f JOIN users u ON u.id=f.followed_id WHERE f.follower_id=? AND u.status='active' ORDER BY u.username COLLATE NOCASE LIMIT 500";const {results}=await env.DB.prepare(sql).bind(ctx.user.id,target.id).all<any>();return json({ok:true,users:results},200,env)}
  if(method==="GET"&&path.startsWith("/api/v1/profiles/")){const username=decodeURIComponent(path.split("/").pop()||"");const p=await env.DB.prepare(`SELECT id,username,display_name,avatar_url,bio,is_verified,role,created_at,(SELECT COUNT(*) FROM follows WHERE followed_id=users.id) followers_count,(SELECT COUNT(*) FROM follows WHERE follower_id=users.id) following_count,EXISTS(SELECT 1 FROM follows WHERE follower_id=? AND followed_id=users.id) is_following FROM users WHERE username=? COLLATE NOCASE AND status='active'`).bind(ctx.user.id,username).first<any>();if(!p)return fail("کاربر پیدا نشد.",404,env);return json({ok:true,profile:{...p,isVerified:!!p.is_verified,isFollowing:!!p.is_following}},200,env)}
