@@ -1,114 +1,46 @@
-interface Env {
-  DB: D1Database;
-  CHAT_BRIDGE_SECRET: string;
-  CORS_ORIGIN?: string;
-}
+interface Env { DB: D1Database; CHAT_BRIDGE_SECRET: string; CORS_ORIGIN?: string; }
+type User = {user_id:string; username:string; display_name:string; avatar_url:string|null; is_verified:number; role?:string};
 const enc = new TextEncoder();
-const cors = (env: Env) => ({
-  "access-control-allow-origin": env.CORS_ORIGIN || "*",
-  "access-control-allow-headers": "authorization, content-type",
-  "access-control-allow-methods": "GET, POST, OPTIONS",
-});
-function json(data: unknown, status = 200, env: Env) {
-  return new Response(JSON.stringify(data), { status, headers: {
-    "content-type": "application/json; charset=utf-8",
-    "cache-control": "no-store", ...cors(env)
-  }});
-}
-function fail(message: string, status: number, env: Env) {
-  return json({ ok: false, error: message }, status, env);
-}
-function b64url(bytes: Uint8Array) {
-  let s = "";
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
-}
-function fromB64url(s: string) {
-  const x = s.replace(/-/g, "+").replace(/_/g, "/");
-  const padded = x + "=".repeat((4 - x.length % 4) % 4);
-  return Uint8Array.from(atob(padded), c => c.charCodeAt(0));
-}
-async function sha256(v: string) {
-  const hash = await crypto.subtle.digest("SHA-256", enc.encode(v));
-  return [...new Uint8Array(hash)].map(x => x.toString(16).padStart(2, "0")).join("");
-}
-async function verifyAssertion(token: string, secret: string): Promise<any | null> {
-  try {
-    const parts = token.split(".");
-    if (parts.length !== 2) return null;
-    const key = await crypto.subtle.importKey("raw", enc.encode(secret),
-      { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
-    const valid = await crypto.subtle.verify("HMAC", key, fromB64url(parts[1]), enc.encode(parts[0]));
-    if (!valid) return null;
-    const payload = JSON.parse(new TextDecoder().decode(fromB64url(parts[0])));
-    const now = Math.floor(Date.now() / 1000);
-    if (payload.iss !== "ef-persian-main" || payload.aud !== "ef-persian-chat" ||
-        typeof payload.sub !== "string" || !payload.sub ||
-        typeof payload.jti !== "string" || !payload.jti ||
-        !Number.isInteger(payload.exp) || payload.exp <= now ||
-        !Number.isInteger(payload.iat) || payload.iat > now + 30 ||
-        payload.exp - payload.iat > 180) return null;
-    return payload;
-  } catch { return null; }
-}
-async function handle(req: Request, env: Env): Promise<Response> {
-  const url = new URL(req.url), path = url.pathname.replace(/\/+$/, "") || "/";
-  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors(env) });
-  if (req.method === "GET" && path === "/") return json({ service: "EF Persian Chat", status: "ok" }, 200, env);
-  if (req.method === "GET" && path === "/api/health") {
-    await env.DB.prepare("SELECT 1").first();
-    return json({ ok: true, database: "connected" }, 200, env);
-  }
-  if (req.method === "POST" && path === "/api/auth/exchange") {
-    if (!env.CHAT_BRIDGE_SECRET || env.CHAT_BRIDGE_SECRET.length < 32)
-      return fail("تنظیمات اتصال امن چت کامل نیست.", 503, env);
-    let body: any;
-    try { body = await req.json(); } catch { return fail("بدنه درخواست معتبر نیست.", 400, env); }
-    const assertion = typeof body?.assertion === "string" ? body.assertion : "";
-    if (!assertion || assertion.length > 5000) return fail("توکن ورود معتبر نیست.", 400, env);
-    const p = await verifyAssertion(assertion, env.CHAT_BRIDGE_SECRET);
-    if (!p) return fail("اعتبار ورود منقضی یا نامعتبر است؛ دوباره تلاش کنید.", 401, env);
-    const now = Math.floor(Date.now() / 1000);
-    await env.DB.prepare("DELETE FROM chat_bridge_nonces WHERE expires_at < ?").bind(now).run();
-    try {
-      await env.DB.prepare("INSERT INTO chat_bridge_nonces(jti, expires_at) VALUES(?, ?)")
-        .bind(p.jti, p.exp).run();
-    } catch { return fail("این درخواست ورود قبلاً استفاده شده است.", 409, env); }
-    const username = String(p.username || "").slice(0, 24);
-    const displayName = String(p.displayName || username).slice(0, 40);
-    if (!username || !displayName) return fail("اطلاعات حساب اصلی ناقص است.", 400, env);
-    await env.DB.prepare(`INSERT INTO chat_users(user_id, username, display_name, avatar_url, is_verified, updated_at)
-      VALUES(?,?,?,?,?,datetime('now'))
-      ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,
-      display_name=excluded.display_name, avatar_url=excluded.avatar_url,
-      is_verified=excluded.is_verified, updated_at=datetime('now')`)
-      .bind(p.sub, username, displayName,
-        typeof p.avatarUrl === "string" ? p.avatarUrl.slice(0, 1500) : null,
-        p.isVerified ? 1 : 0).run();
-    const token = b64url(crypto.getRandomValues(new Uint8Array(32)));
-    const expiresAt = now + 12 * 60 * 60;
-    const id = crypto.randomUUID();
-    await env.DB.prepare("INSERT INTO chat_sessions(id,user_id,token_hash,expires_at) VALUES(?,?,?,?)")
-      .bind(id, p.sub, await sha256(token), expiresAt).run();
-    return json({ ok: true, token, expiresAt }, 200, env);
-  }
-  if (req.method === "GET" && path === "/api/auth/me") {
-    const token = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") || "";
-    if (!token) return fail("ابتدا وارد چت شوید.", 401, env);
-    const row = await env.DB.prepare(`SELECT u.user_id,u.username,u.display_name,u.avatar_url,u.is_verified,s.expires_at
-      FROM chat_sessions s JOIN chat_users u ON u.user_id=s.user_id
-      WHERE s.token_hash=? AND s.expires_at>?`).bind(await sha256(token), Math.floor(Date.now()/1000)).first<any>();
-    if (!row) return fail("نشست چت منقضی شده است.", 401, env);
-    return json({ ok: true, user: row }, 200, env);
-  }
-  if (req.method === "POST" && path === "/api/auth/logout") {
-    const token = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") || "";
-    if (token) await env.DB.prepare("DELETE FROM chat_sessions WHERE token_hash=?").bind(await sha256(token)).run();
-    return json({ ok: true }, 200, env);
-  }
-  return fail("مسیر پیدا نشد.", 404, env);
-}
-export default { async fetch(req: Request, env: Env): Promise<Response> {
-  try { return await handle(req, env); }
-  catch { return json({ ok: false, error: "خطای داخلی سرویس چت." }, 500, env); }
-}};
+const cors = (env:Env) => ({'access-control-allow-origin':env.CORS_ORIGIN||'*','access-control-allow-headers':'authorization, content-type, idempotency-key','access-control-allow-methods':'GET, POST, PATCH, DELETE, OPTIONS','vary':'Origin'});
+function json(data:unknown,status=200,env:Env){return new Response(JSON.stringify(data),{status,headers:{'content-type':'application/json; charset=utf-8','cache-control':'no-store',...cors(env)}})}
+function fail(message:string,status:number,env:Env){return json({ok:false,error:message},status,env)}
+function b64url(bytes:Uint8Array){let s='';for(const b of bytes)s+=String.fromCharCode(b);return btoa(s).replace(/=/g,'').replace(/\+/g,'-').replace(/\//g,'_')}
+function fromB64url(s:string){const x=s.replace(/-/g,'+').replace(/_/g,'/');return Uint8Array.from(atob(x+'='.repeat((4-x.length%4)%4)),c=>c.charCodeAt(0))}
+async function sha256(v:string){const h=await crypto.subtle.digest('SHA-256',enc.encode(v));return [...new Uint8Array(h)].map(x=>x.toString(16).padStart(2,'0')).join('')}
+function newId(){return crypto.randomUUID()}
+async function verifyAssertion(token:string,secret:string,audience='ef-persian-chat'):Promise<any|null>{try{const p=token.split('.');if(p.length!==2)return null;const k=await crypto.subtle.importKey('raw',enc.encode(secret),{name:'HMAC',hash:'SHA-256'},false,['verify']);if(!await crypto.subtle.verify('HMAC',k,fromB64url(p[1]),enc.encode(p[0])))return null;const v=JSON.parse(new TextDecoder().decode(fromB64url(p[0]))),now=Math.floor(Date.now()/1000);if(v.iss!=='ef-persian-main'||v.aud!==audience||typeof v.sub!=='string'||!v.sub||typeof v.jti!=='string'||!Number.isInteger(v.exp)||v.exp<=now||!Number.isInteger(v.iat)||v.iat>now+30||v.exp-v.iat>180)return null;return v}catch{return null}}
+async function auth(req:Request,env:Env):Promise<User|null>{const t=req.headers.get('authorization')?.replace(/^Bearer\s+/i,'')||'';if(!t)return null;return await env.DB.prepare(`SELECT u.user_id,u.username,u.display_name,u.avatar_url,u.is_verified,u.role FROM chat_sessions s JOIN chat_users u ON u.user_id=s.user_id WHERE s.token_hash=? AND s.expires_at>?`).bind(await sha256(t),Math.floor(Date.now()/1000)).first<User>()}
+async function body(req:Request){try{return await req.json() as any}catch{return null}}
+async function blocked(db:D1Database,a:string,b:string){return !!(await db.prepare('SELECT 1 FROM chat_blocks WHERE (blocker_id=? AND blocked_id=?) OR (blocker_id=? AND blocked_id=?) LIMIT 1').bind(a,b,b,a).first())}
+function pair(a:string,b:string){return a<b?[a,b]:[b,a]}
+async function conversationFor(db:D1Database,id:string,u:string){return await db.prepare('SELECT * FROM chat_conversations WHERE id=? AND (user_low=? OR user_high=?)').bind(id,u,u).first<any>()}
+async function handle(req:Request,env:Env):Promise<Response>{const url=new URL(req.url),path=url.pathname.replace(/\/+$/,'')||'/';if(req.method==='OPTIONS')return new Response(null,{status:204,headers:cors(env)});
+ if(req.method==='GET'&&path==='/')return json({service:'EF Persian Chat',status:'ok'},200,env);
+ if(req.method==='GET'&&path==='/api/health'){await env.DB.prepare('SELECT 1').first();return json({ok:true,database:'connected'},200,env)}
+ if(req.method==='POST'&&path==='/api/users/sync'){if(!env.CHAT_BRIDGE_SECRET||env.CHAT_BRIDGE_SECRET.length<32)return fail('تنظیمات اتصال امن چت کامل نیست.',503,env);const b=await body(req),assertion=typeof b?.assertion==='string'?b.assertion:'';const p=await verifyAssertion(assertion,env.CHAT_BRIDGE_SECRET,'ef-persian-chat-sync');if(!p)return fail('مجوز همگام‌سازی نامعتبر یا منقضی است.',401,env);const now=Math.floor(Date.now()/1000);await env.DB.prepare('DELETE FROM chat_bridge_nonces WHERE expires_at < ?').bind(now).run();try{await env.DB.prepare('INSERT INTO chat_bridge_nonces(jti,expires_at) VALUES(?,?)').bind(p.jti,p.exp).run()}catch{return fail('این درخواست همگام‌سازی قبلاً استفاده شده است.',409,env)}const username=String(p.username||'').slice(0,24),displayName=String(p.displayName||username).slice(0,40);if(!username||!displayName)return fail('اطلاعات حساب ناقص است.',400,env);await env.DB.prepare(`INSERT INTO chat_users(user_id,username,display_name,avatar_url,is_verified,role,updated_at) VALUES(?,?,?,?,?,?,datetime('now')) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,display_name=excluded.display_name,avatar_url=excluded.avatar_url,is_verified=excluded.is_verified,role=excluded.role,updated_at=datetime('now')`).bind(p.sub,username,displayName,typeof p.avatarUrl==='string'?p.avatarUrl.slice(0,1500):null,p.isVerified?1:0,p.role==='admin'?'admin':'user').run();return json({ok:true,userId:p.sub},200,env)}
+ if(req.method==='POST'&&path==='/api/auth/exchange'){if(!env.CHAT_BRIDGE_SECRET||env.CHAT_BRIDGE_SECRET.length<32)return fail('تنظیمات اتصال امن چت کامل نیست.',503,env);const b=await body(req),assertion=typeof b?.assertion==='string'?b.assertion:'';if(!assertion||assertion.length>5000)return fail('توکن ورود معتبر نیست.',400,env);const p=await verifyAssertion(assertion,env.CHAT_BRIDGE_SECRET);if(!p)return fail('اعتبار ورود منقضی یا نامعتبر است؛ دوباره تلاش کنید.',401,env);const now=Math.floor(Date.now()/1000);await env.DB.prepare('DELETE FROM chat_bridge_nonces WHERE expires_at < ?').bind(now).run();try{await env.DB.prepare('INSERT INTO chat_bridge_nonces(jti,expires_at) VALUES(?,?)').bind(p.jti,p.exp).run()}catch{return fail('این درخواست ورود قبلاً استفاده شده است.',409,env)}const username=String(p.username||'').slice(0,24),displayName=String(p.displayName||username).slice(0,40);if(!username||!displayName)return fail('اطلاعات حساب اصلی ناقص است.',400,env);await env.DB.prepare(`INSERT INTO chat_users(user_id,username,display_name,avatar_url,is_verified,role,updated_at) VALUES(?,?,?,?,?,?,datetime('now')) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,display_name=excluded.display_name,avatar_url=excluded.avatar_url,is_verified=excluded.is_verified,role=excluded.role,updated_at=datetime('now')`).bind(p.sub,username,displayName,typeof p.avatarUrl==='string'?p.avatarUrl.slice(0,1500):null,p.isVerified?1:0,p.role==='admin'?'admin':'user').run();const token=b64url(crypto.getRandomValues(new Uint8Array(32))),expiresAt=now+12*3600;await env.DB.prepare('INSERT INTO chat_sessions(id,user_id,token_hash,expires_at) VALUES(?,?,?,?)').bind(newId(),p.sub,await sha256(token),expiresAt).run();return json({ok:true,token,expiresAt},200,env)}
+ if(req.method==='POST'&&path==='/api/auth/logout'){const t=req.headers.get('authorization')?.replace(/^Bearer\s+/i,'')||'';if(t)await env.DB.prepare('DELETE FROM chat_sessions WHERE token_hash=?').bind(await sha256(t)).run();return json({ok:true},200,env)}
+ const me=await auth(req,env);if(!me)return fail('نشست چت معتبر نیست؛ دوباره وارد شوید.',401,env);
+ if(req.method==='GET'&&path==='/api/auth/me'){await env.DB.prepare('INSERT INTO chat_presence(user_id,last_seen) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET last_seen=excluded.last_seen').bind(me.user_id,Math.floor(Date.now()/1000)).run();return json({ok:true,user:me},200,env)}
+ if(req.method==='POST'&&path==='/api/presence'){await env.DB.prepare('INSERT INTO chat_presence(user_id,last_seen) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET last_seen=excluded.last_seen').bind(me.user_id,Math.floor(Date.now()/1000)).run();return json({ok:true},200,env)}
+ const presenceMatch=path.match(/^\/api\/presence\/([\w-]+)$/);if(req.method==='GET'&&presenceMatch){const row=await env.DB.prepare('SELECT last_seen FROM chat_presence WHERE user_id=?').bind(presenceMatch[1]).first<any>();const lastSeen=Number(row?.last_seen||0);return json({ok:true,online:lastSeen>0&&Math.floor(Date.now()/1000)-lastSeen<60,lastSeen},200,env)}
+ if(req.method==='GET'&&path==='/api/chat/summary'){const [incoming,outgoing,conversations,unread,unseenRequests]=await Promise.all([env.DB.prepare(`SELECT r.id,r.sender_id,u.username,u.display_name,u.avatar_url,r.created_at,r.seen_at FROM chat_requests r JOIN chat_users u ON u.user_id=r.sender_id WHERE r.recipient_id=? AND r.status='pending' ORDER BY r.created_at DESC LIMIT 50`).bind(me.user_id).all(),env.DB.prepare(`SELECT r.id,r.recipient_id,u.username,u.display_name,u.avatar_url,r.created_at FROM chat_requests r JOIN chat_users u ON u.user_id=r.recipient_id WHERE r.sender_id=? AND r.status='pending' ORDER BY r.created_at DESC LIMIT 50`).bind(me.user_id).all(),env.DB.prepare(`SELECT c.id,c.updated_at,CASE WHEN c.user_low=? THEN u2.user_id ELSE u1.user_id END peer_id,CASE WHEN c.user_low=? THEN u2.username ELSE u1.username END username,CASE WHEN c.user_low=? THEN u2.display_name ELSE u1.display_name END display_name,CASE WHEN c.user_low=? THEN u2.avatar_url ELSE u1.avatar_url END avatar_url,(SELECT body FROM chat_messages m WHERE m.conversation_id=c.id ORDER BY m.created_at DESC,m.id DESC LIMIT 1) last_message,(SELECT COUNT(*) FROM chat_messages m WHERE m.conversation_id=c.id AND m.sender_id<>? AND m.read_at IS NULL) unread_count,CASE WHEN c.user_low=? THEN (SELECT last_seen FROM chat_presence WHERE user_id=c.user_high) ELSE (SELECT last_seen FROM chat_presence WHERE user_id=c.user_low) END peer_last_seen FROM chat_conversations c JOIN chat_users u1 ON u1.user_id=c.user_low JOIN chat_users u2 ON u2.user_id=c.user_high WHERE c.user_low=? OR c.user_high=? ORDER BY c.updated_at DESC LIMIT 100`).bind(me.user_id,me.user_id,me.user_id,me.user_id,me.user_id,me.user_id,me.user_id,me.user_id).all(),env.DB.prepare(`SELECT COUNT(*) n FROM chat_messages m JOIN chat_conversations c ON c.id=m.conversation_id WHERE (c.user_low=? OR c.user_high=?) AND m.sender_id<>? AND m.read_at IS NULL`).bind(me.user_id,me.user_id,me.user_id).first<any>(),env.DB.prepare("SELECT COUNT(*) n FROM chat_requests WHERE recipient_id=? AND status='pending' AND seen_at IS NULL").bind(me.user_id).first<any>()]);return json({ok:true,incoming:incoming.results,outgoing:outgoing.results,conversations:conversations.results,unread:Number(unread?.n||0),unseenRequests:Number(unseenRequests?.n||0)},200,env)}
+ if(req.method==='POST'&&path==='/api/chat/reports'){
+  const b=await body(req),target=String(b?.userId||'').slice(0,100),reason=String(b?.reason||'').slice(0,80),details=String(b?.details||'').slice(0,1000);
+  if(!target||target===me.user_id||!reason)return fail('کاربر و دلیل گزارش الزامی است.',400,env);
+  const exists=await env.DB.prepare('SELECT user_id FROM chat_users WHERE user_id=?').bind(target).first();if(!exists)return fail('کاربر پیدا نشد.',404,env);
+  const rid=newId();await env.DB.prepare("INSERT INTO chat_reports(id,reporter_id,target_id,reason,details) VALUES(?,?,?,?,?)").bind(rid,me.user_id,target,reason,details).run();return json({ok:true,reportId:rid},201,env);
+ }
+ if(path==='/api/admin/chat-reports'){
+  if(me.role!=='admin'||me.username.toLowerCase()!=='reports')return fail('فقط مدیر اصلی Reports اجازه دسترسی دارد.',403,env);
+  if(req.method==='GET'){const status=url.searchParams.get('status')||'open';const r=await env.DB.prepare(`SELECT cr.*,a.username reporter_username,a.display_name reporter_name,b.username target_username,b.display_name target_name FROM chat_reports cr JOIN chat_users a ON a.user_id=cr.reporter_id JOIN chat_users b ON b.user_id=cr.target_id WHERE cr.status=? ORDER BY cr.created_at DESC LIMIT 100`).bind(status).all();return json({ok:true,reports:r.results},200,env)}
+  const b=await body(req),rid=String(b?.reportId||''),status=['reviewed','dismissed','actioned'].includes(String(b?.status))?String(b.status):'reviewed';if(!rid)return fail('شناسه گزارش معتبر نیست.',400,env);await env.DB.prepare("UPDATE chat_reports SET status=?,reviewed_by=?,reviewed_at=datetime('now') WHERE id=?").bind(status,me.user_id,rid).run();return json({ok:true},200,env);
+ }
+ if(req.method==='POST'&&path==='/api/requests/read'){await env.DB.prepare("UPDATE chat_requests SET seen_at=datetime('now') WHERE recipient_id=? AND status='pending' AND seen_at IS NULL").bind(me.user_id).run();return json({ok:true},200,env)}
+ if(req.method==='POST'&&path==='/api/requests'){const b=await body(req),to=String(b?.userId||'').slice(0,100);if(!to||to===me.user_id)return fail('کاربر مقصد معتبر نیست.',400,env);const target=await env.DB.prepare('SELECT user_id FROM chat_users WHERE user_id=?').bind(to).first();if(!target)return fail('این کاربر هنوز وارد بخش چت نشده است.',404,env);if(await blocked(env.DB,me.user_id,to))return fail('بین این دو حساب محدودیت مسدودسازی وجود دارد.',403,env);const [lo,hi]=pair(me.user_id,to);const existingConversation=await env.DB.prepare('SELECT id FROM chat_conversations WHERE user_low=? AND user_high=?').bind(lo,hi).first<any>();if(existingConversation)return json({ok:true,conversationId:existingConversation.id,alreadyConnected:true},200,env);const reversePending=await env.DB.prepare("SELECT id FROM chat_requests WHERE sender_id=? AND recipient_id=? AND status='pending'").bind(to,me.user_id).first<any>();if(reversePending)return json({ok:true,requestId:reversePending.id,incomingRequest:true},200,env);const existing=await env.DB.prepare(`SELECT id,status FROM chat_requests WHERE sender_id=? AND recipient_id=?`).bind(me.user_id,to).first<any>();if(existing?.status==='pending')return json({ok:true,requestId:existing.id,duplicate:true},200,env);const id=newId();await env.DB.prepare(`INSERT INTO chat_requests(id,sender_id,recipient_id,status) VALUES(?,?,?,'pending') ON CONFLICT(sender_id,recipient_id) DO UPDATE SET id=excluded.id,status='pending',seen_at=NULL,updated_at=datetime('now')`).bind(id,me.user_id,to).run();return json({ok:true,requestId:id},201,env)}
+ const reqMatch=path.match(/^\/api\/requests\/([\w-]+)\/(accept|decline|cancel)$/);if(req.method==='POST'&&reqMatch){const r=await env.DB.prepare('SELECT * FROM chat_requests WHERE id=?').bind(reqMatch[1]).first<any>();if(!r)return fail('درخواست پیدا نشد.',404,env);const action=reqMatch[2];if(action==='accept'&&r.recipient_id===me.user_id&&r.status==='pending'){const [lo,hi]=pair(r.sender_id,r.recipient_id),cid=newId();await env.DB.prepare(`INSERT INTO chat_conversations(id,user_low,user_high) VALUES(?,?,?) ON CONFLICT(user_low,user_high) DO NOTHING`).bind(cid,lo,hi).run();const c=await env.DB.prepare('SELECT id FROM chat_conversations WHERE user_low=? AND user_high=?').bind(lo,hi).first<any>();await env.DB.prepare("UPDATE chat_requests SET status='accepted',updated_at=datetime('now') WHERE id=?").bind(r.id).run();return json({ok:true,conversationId:c.id},200,env)}if(action==='decline'&&r.recipient_id===me.user_id&&r.status==='pending'){await env.DB.prepare("UPDATE chat_requests SET status='declined',updated_at=datetime('now') WHERE id=?").bind(r.id).run();return json({ok:true},200,env)}if(action==='cancel'&&r.sender_id===me.user_id&&r.status==='pending'){await env.DB.prepare("UPDATE chat_requests SET status='cancelled',updated_at=datetime('now') WHERE id=?").bind(r.id).run();return json({ok:true},200,env)}return fail('اجازه انجام این عملیات را ندارید.',403,env)}
+ if(req.method==='GET'&&path==='/api/blocks'){const r=await env.DB.prepare('SELECT b.blocked_id user_id,u.username,u.display_name,u.avatar_url,b.created_at FROM chat_blocks b JOIN chat_users u ON u.user_id=b.blocked_id WHERE b.blocker_id=? ORDER BY b.created_at DESC').bind(me.user_id).all();return json({ok:true,blocks:r.results},200,env)}
+ const blockMatch=path.match(/^\/api\/blocks\/([\w-]+)$/);if(blockMatch&&req.method==='POST'){const target=blockMatch[1];if(target===me.user_id)return fail('نمی‌توانید خودتان را مسدود کنید.',400,env);const exists=await env.DB.prepare('SELECT user_id FROM chat_users WHERE user_id=?').bind(target).first();if(!exists)return fail('کاربر پیدا نشد.',404,env);await env.DB.prepare('INSERT OR IGNORE INTO chat_blocks(blocker_id,blocked_id) VALUES(?,?)').bind(me.user_id,target).run();await env.DB.prepare("UPDATE chat_requests SET status='cancelled',updated_at=datetime('now') WHERE status='pending' AND ((sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?))").bind(me.user_id,target,target,me.user_id).run();return json({ok:true},200,env)}if(blockMatch&&req.method==='DELETE'){await env.DB.prepare('DELETE FROM chat_blocks WHERE blocker_id=? AND blocked_id=?').bind(me.user_id,blockMatch[1]).run();return json({ok:true},200,env)}
+ const convMatch=path.match(/^\/api\/conversations\/([\w-]+)(?:\/(messages|read))?$/);if(convMatch){const cid=convMatch[1],part=convMatch[2],c=await conversationFor(env.DB,cid,me.user_id);if(!c)return fail('گفتگو پیدا نشد.',404,env);const peer=c.user_low===me.user_id?c.user_high:c.user_low;if(await blocked(env.DB,me.user_id,peer))return fail('این گفتگو به‌دلیل مسدودسازی در دسترس نیست.',403,env);if(req.method==='GET'&&part==='messages'){const before=url.searchParams.get('before'),limit=Math.min(50,Math.max(1,Number(url.searchParams.get('limit')||30)));const r=before?await env.DB.prepare(`SELECT id,sender_id,body,created_at,read_at FROM chat_messages WHERE conversation_id=? AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT ?`).bind(cid,before,before,before,limit).all():await env.DB.prepare('SELECT id,sender_id,body,created_at,read_at FROM chat_messages WHERE conversation_id=? ORDER BY created_at DESC,id DESC LIMIT ?').bind(cid,limit).all();return json({ok:true,messages:r.results.reverse()},200,env)}if(req.method==='POST'&&part==='messages'){const b=await body(req),text=typeof b?.text==='string'?b.text.trim():'',nonce=String(req.headers.get('idempotency-key')||b?.clientNonce||'').slice(0,100);if(!text||text.length>4000)return fail('پیام باید بین ۱ تا ۴۰۰۰ نویسه باشد.',400,env);if(!nonce)return fail('شناسه یکتای پیام لازم است.',400,env);const old=await env.DB.prepare('SELECT id FROM chat_messages WHERE sender_id=? AND client_nonce=?').bind(me.user_id,nonce).first<any>();if(old)return json({ok:true,messageId:old.id,duplicate:true},200,env);const id=newId();await env.DB.prepare('INSERT INTO chat_messages(id,conversation_id,sender_id,body,client_nonce) VALUES(?,?,?,?,?)').bind(id,cid,me.user_id,text,nonce).run();await env.DB.prepare("UPDATE chat_conversations SET updated_at=datetime('now') WHERE id=?").bind(cid).run();return json({ok:true,messageId:id},201,env)}if(req.method==='POST'&&part==='read'){await env.DB.prepare("UPDATE chat_messages SET read_at=datetime('now') WHERE conversation_id=? AND sender_id<>? AND read_at IS NULL").bind(cid,me.user_id).run();return json({ok:true},200,env)}}
+ return fail('مسیر پیدا نشد.',404,env)}
+export default {async fetch(req:Request,env:Env):Promise<Response>{try{return await handle(req,env)}catch(e){return json({ok:false,error:'خطای داخلی سرویس چت.'},500,env)}}};
