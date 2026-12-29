@@ -1,0 +1,12 @@
+name = "ef-persian-chat"
+main = "src/index.ts"
+compatibility_date = "2026-12-15"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "ef-persian-chat-db"
+database_id = "56dfc356-bcd9-456a-97c7-9475a2c27dcb"
+migrations_dir = "migrations"
+
+[vars]
+CORS_ORIGIN = "*"
